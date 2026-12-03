@@ -18,6 +18,8 @@ use crate::config::CaptureWindowConfig;
 /// picking a new one (or in [`show_regions`]'s read-only preview) — the
 /// name is drawn *inside* the box (not floating above it), so a labeled box
 /// stays visually self-contained even near the edge of the image.
+type SelectionResult = Arc<Mutex<Option<((u32, u32), (u32, u32))>>>;
+
 #[derive(Clone)]
 pub struct ExistingRegion {
     pub rect: (u32, u32, u32, u32),
@@ -53,7 +55,7 @@ pub fn select_region_rect(
     let color_image =
         egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba.as_raw());
 
-    let result: Arc<Mutex<Option<((u32, u32), (u32, u32))>>> = Arc::new(Mutex::new(None));
+    let result: SelectionResult = Arc::new(Mutex::new(None));
     let base_scale = fit_scale(width, height, cfg.width, cfg.height);
     let app = SelectorApp {
         color_image: Some(color_image),
@@ -88,7 +90,7 @@ pub fn select_region_rect(
         "ocr-translate-selector",
         native_options,
         Box::new(|cc| {
-            crate::fonts::install_cjk_fallback(&cc.egui_ctx);
+            crate::ui::setup(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -119,7 +121,7 @@ pub fn show_regions(
     let color_image =
         egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba.as_raw());
 
-    let result: Arc<Mutex<Option<((u32, u32), (u32, u32))>>> = Arc::new(Mutex::new(None));
+    let result: SelectionResult = Arc::new(Mutex::new(None));
     let base_scale = fit_scale(width, height, cfg.width, cfg.height);
     let app = SelectorApp {
         color_image: Some(color_image),
@@ -154,7 +156,7 @@ pub fn show_regions(
         "ocr-translate-show-regions",
         native_options,
         Box::new(|cc| {
-            crate::fonts::install_cjk_fallback(&cc.egui_ctx);
+            crate::ui::setup(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -193,7 +195,7 @@ struct SelectorApp {
     /// selection entirely (zoom/pan still work), since that window has
     /// nothing to select, only regions to look at.
     interactive: bool,
-    result: Arc<Mutex<Option<((u32, u32), (u32, u32))>>>,
+    result: SelectionResult,
 }
 
 impl SelectorApp {
@@ -256,6 +258,7 @@ impl eframe::App for SelectorApp {
                     // select, any click just closes the window.
                     if pointer.primary_clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
                     }
                 } else if pointer.primary_pressed() {
                     // Left-drag selects the crop rectangle.
@@ -278,6 +281,7 @@ impl eframe::App for SelectorApp {
                             let y1 = p1.y.clamp(0.0, h as f32) as u32;
                             *self.result.lock().unwrap() = Some(((x0, y0), (x1, y1)));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            return;
                         }
                     }
                     self.drag_start = None;
@@ -305,58 +309,217 @@ impl eframe::App for SelectorApp {
                     let min = image_origin + egui::vec2(x as f32, y as f32) * scale;
                     let size = egui::vec2(w as f32, h as f32) * scale;
                     let rect = egui::Rect::from_min_size(min, size);
-                    ui.painter().rect_stroke(
+                    ui.painter().rect(
                         rect,
                         0.0,
-                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(80, 160, 255)),
+                        crate::ui::CYAN_SOFT,
+                        egui::Stroke::new(2.0_f32, crate::ui::CYAN),
                     );
                     // Name drawn *inside* the box (top-left corner, clipped
                     // to the box), not floating above it — stays readable
                     // even for a region near the top edge of the image.
-                    ui.painter().with_clip_rect(rect).text(
-                        rect.min + egui::vec2(4.0, 2.0),
-                        egui::Align2::LEFT_TOP,
-                        &region.name,
-                        egui::FontId::proportional(13.0),
-                        egui::Color32::from_rgb(80, 160, 255),
+                    let label_galley = ui.painter().layout_no_wrap(
+                        region.name.clone(),
+                        egui::FontId::proportional(12.5),
+                        crate::ui::CYAN,
                     );
+                    let pad = egui::vec2(6.0, 2.0);
+                    let pill_rect = egui::Rect::from_min_size(
+                        rect.min + egui::vec2(4.0, 4.0),
+                        label_galley.size() + pad * 2.0,
+                    );
+                    let clipped_painter = ui.painter().with_clip_rect(rect);
+                    clipped_painter.rect_filled(
+                        pill_rect,
+                        egui::Rounding::same(4.0),
+                        egui::Color32::from_rgba_unmultiplied(15, 17, 23, 215),
+                    );
+                    clipped_painter.galley(pill_rect.min + pad, label_galley, crate::ui::CYAN);
                 }
 
-                if let (Some(start), Some(current)) = (self.drag_start, self.drag_current) {
-                    let selection = egui::Rect::from_two_pos(start, current);
-                    ui.painter().rect_stroke(
-                        selection,
-                        0.0,
-                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 80, 80)),
-                    );
-                    ui.painter().rect_filled(
-                        selection,
-                        0.0,
-                        egui::Color32::from_rgba_unmultiplied(255, 80, 80, 40),
-                    );
+                if self.interactive && self.drag_start.is_none() {
+                    if let Some(pos) = pointer.hover_pos() {
+                        if panel_rect.contains(pos) {
+                            let guide_stroke = egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 55),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(pos.x, panel_rect.min.y),
+                                    egui::pos2(pos.x, panel_rect.max.y),
+                                ],
+                                guide_stroke,
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(panel_rect.min.x, pos.y),
+                                    egui::pos2(panel_rect.max.x, pos.y),
+                                ],
+                                guide_stroke,
+                            );
+                        }
+                    }
                 }
 
-                let hint_pos = panel_rect.min + egui::vec2(8.0, 8.0);
+                if self.interactive {
+                    if let (Some(start), Some(current)) = (self.drag_start, self.drag_current) {
+                        let selection = egui::Rect::from_two_pos(start, current).intersect(panel_rect);
+                        let dim = egui::Color32::from_rgba_unmultiplied(10, 12, 18, 145);
+                        if selection.min.y > panel_rect.min.y {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    panel_rect.min,
+                                    egui::pos2(panel_rect.max.x, selection.min.y),
+                                ),
+                                0.0,
+                                dim,
+                            );
+                        }
+                        if selection.max.y < panel_rect.max.y {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(panel_rect.min.x, selection.max.y),
+                                    panel_rect.max,
+                                ),
+                                0.0,
+                                dim,
+                            );
+                        }
+                        if selection.min.x > panel_rect.min.x {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(panel_rect.min.x, selection.min.y),
+                                    egui::pos2(selection.min.x, selection.max.y),
+                                ),
+                                0.0,
+                                dim,
+                            );
+                        }
+                        if selection.max.x < panel_rect.max.x {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(selection.max.x, selection.min.y),
+                                    egui::pos2(panel_rect.max.x, selection.max.y),
+                                ),
+                                0.0,
+                                dim,
+                            );
+                        }
+
+                        ui.painter().rect_stroke(
+                            selection,
+                            0.0,
+                            egui::Stroke::new(2.0_f32, crate::ui::ACCENT_HOVER),
+                        );
+
+                        let arm = 10.0_f32
+                            .min(selection.width() * 0.5)
+                            .min(selection.height() * 0.5);
+                        if arm > 0.0 {
+                            let corner_stroke = egui::Stroke::new(2.5_f32, egui::Color32::WHITE);
+                            let min = selection.min;
+                            let max = selection.max;
+                            for (a, b, c) in [
+                                (
+                                    egui::pos2(min.x, min.y + arm),
+                                    min,
+                                    egui::pos2(min.x + arm, min.y),
+                                ),
+                                (
+                                    egui::pos2(max.x - arm, min.y),
+                                    egui::pos2(max.x, min.y),
+                                    egui::pos2(max.x, min.y + arm),
+                                ),
+                                (
+                                    egui::pos2(min.x, max.y - arm),
+                                    egui::pos2(min.x, max.y),
+                                    egui::pos2(min.x + arm, max.y),
+                                ),
+                                (
+                                    egui::pos2(max.x - arm, max.y),
+                                    max,
+                                    egui::pos2(max.x, max.y - arm),
+                                ),
+                            ] {
+                                ui.painter().line_segment([a, b], corner_stroke);
+                                ui.painter().line_segment([b, c], corner_stroke);
+                            }
+                        }
+
+                        let (img_w, img_h) = self.image_size;
+                        let p0 = self.screen_to_image(panel_rect.min, selection.min);
+                        let p1 = self.screen_to_image(panel_rect.min, selection.max);
+                        let px_w = (p1.x.clamp(0.0, img_w as f32) - p0.x.clamp(0.0, img_w as f32))
+                            .round() as u32;
+                        let px_h = (p1.y.clamp(0.0, img_h as f32) - p0.y.clamp(0.0, img_h as f32))
+                            .round() as u32;
+                        let dim_text = format!("{px_w} × {px_h} px");
+                        let dim_galley = ui.painter().layout_no_wrap(
+                            dim_text,
+                            egui::FontId::monospace(12.0),
+                            egui::Color32::WHITE,
+                        );
+                        let pill_pad = egui::vec2(8.0, 4.0);
+                        let pill_size = dim_galley.size() + pill_pad * 2.0;
+                        let below_y = selection.max.y + 6.0;
+                        let pill_y = if below_y + pill_size.y <= panel_rect.max.y - 4.0 {
+                            below_y
+                        } else {
+                            (selection.min.y - 6.0 - pill_size.y).max(panel_rect.min.y + 4.0)
+                        };
+                        let max_x = (panel_rect.max.x - pill_size.x - 4.0).max(panel_rect.min.x + 4.0);
+                        let pill_x = (selection.center().x - pill_size.x * 0.5)
+                            .clamp(panel_rect.min.x + 4.0, max_x);
+                        let pill_rect =
+                            egui::Rect::from_min_size(egui::pos2(pill_x, pill_y), pill_size);
+                        ui.painter().rect(
+                            pill_rect,
+                            egui::Rounding::same(6.0),
+                            egui::Color32::from_rgba_unmultiplied(15, 17, 23, 225),
+                            egui::Stroke::new(1.0_f32, crate::ui::BORDER_SUBTLE),
+                        );
+                        ui.painter().galley(
+                            pill_rect.min + pill_pad,
+                            dim_galley,
+                            egui::Color32::WHITE,
+                        );
+                    }
+                }
+
+                let pct = (self.zoom * 100.0).round() as u32;
                 let hint = if self.interactive {
                     format!(
-                        "scroll: zoom ({:.0}%) · right-drag: pan · left-drag: select · Esc: cancel",
-                        self.zoom * 100.0
+                        "Zoom {pct}%  ·  Scroll: zoom  ·  Right-drag: pan  ·  Left-drag: select  ·  Esc: cancel"
                     )
                 } else {
                     format!(
-                        "scroll: zoom ({:.0}%) · right-drag: pan · click/Esc: close",
-                        self.zoom * 100.0
+                        "Zoom {pct}%  ·  Scroll: zoom  ·  Right-drag: pan  ·  Click / Esc: close"
                     )
                 };
-                ui.painter().text(
-                    hint_pos,
-                    egui::Align2::LEFT_TOP,
+                let hud_galley = ui.painter().layout_no_wrap(
                     hint,
-                    egui::FontId::proportional(14.0),
-                    egui::Color32::WHITE,
+                    egui::FontId::proportional(13.0),
+                    crate::ui::TEXT_PRIMARY,
+                );
+                let hud_pad = egui::vec2(12.0, 6.0);
+                let hud_size = hud_galley.size() + hud_pad * 2.0;
+                let hud_x = (panel_rect.center().x - hud_size.x * 0.5).max(panel_rect.min.x + 8.0);
+                let hud_rect = egui::Rect::from_min_size(
+                    egui::pos2(hud_x, panel_rect.min.y + 12.0),
+                    hud_size,
+                );
+                ui.painter().rect(
+                    hud_rect,
+                    egui::Rounding::same(8.0),
+                    egui::Color32::from_rgba_unmultiplied(15, 17, 23, 220),
+                    egui::Stroke::new(1.0_f32, crate::ui::BORDER_SUBTLE),
+                );
+                ui.painter().galley(
+                    hud_rect.min + hud_pad,
+                    hud_galley,
+                    crate::ui::TEXT_PRIMARY,
                 );
             });
-
-        ctx.request_repaint();
     }
 }

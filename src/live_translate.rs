@@ -5,6 +5,9 @@ use anyhow::Result;
 
 use crate::config::AppConfig;
 use crate::translate::{self, TranslateRequest};
+use crate::ui;
+
+const COPIED_FLASH_SECS: f32 = 1.5;
 
 #[derive(Clone)]
 enum Status {
@@ -12,17 +15,6 @@ enum Status {
     Translating,
     Done { provider: String },
     Error(String),
-}
-
-impl Status {
-    fn label(&self) -> String {
-        match self {
-            Status::WaitingForClipboard => "Waiting for clipboard text...".to_string(),
-            Status::Translating => "Translating...".to_string(),
-            Status::Done { provider } => format!("Up to date (via {provider})"),
-            Status::Error(e) => format!("Error: {e}"),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -96,7 +88,7 @@ pub fn run(cfg: &AppConfig) -> Result<()> {
         "ocr-translate-live",
         native_options,
         Box::new(|cc| {
-            crate::fonts::install_cjk_fallback(&cc.egui_ctx);
+            ui::setup(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -171,64 +163,137 @@ impl eframe::App for LiveTranslateApp {
             return;
         }
 
-        let (source, translated, status_label) = {
+        let (source, translated, status) = {
             let s = self.state.lock().unwrap();
-            let status = s
-                .status
-                .as_ref()
-                .map(Status::label)
-                .unwrap_or_else(|| Status::WaitingForClipboard.label());
+            let status = s.status.clone().unwrap_or(Status::WaitingForClipboard);
             (s.source.clone(), s.translated.clone(), status)
         };
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.style_mut().override_font_id = Some(egui::FontId::proportional(self.font_size));
-
-            ui.horizontal(|ui| {
-                ui.heading("Live Clipboard Translate");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.show_source, "Show source");
-                });
-            });
-            ui.label(egui::RichText::new(status_label).weak());
-            ui.separator();
-
-            if self.show_source {
-                ui.label(egui::RichText::new("Source").weak());
-                egui::ScrollArea::vertical()
-                    .id_source("live_source")
-                    .max_height(ui.available_height() * 0.4)
-                    .show(ui, |ui| {
-                        ui.add(egui::Label::new(&source).wrap());
-                    });
-                ui.add_space(8.0);
+        let copied_recently = match self.copied_flash {
+            Some(at) if at.elapsed().as_secs_f32() < COPIED_FLASH_SECS => true,
+            Some(_) => {
+                self.copied_flash = None;
+                false
             }
+            None => false,
+        };
 
-            ui.label(egui::RichText::new("Translated").weak());
-            egui::ScrollArea::vertical()
-                .id_source("live_translated")
-                .show(ui, |ui| {
-                    ui.add(egui::Label::new(&translated).wrap());
+        egui::TopBottomPanel::top("live_header")
+            .frame(ui::header_panel_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Live Clipboard")
+                            .size(16.0)
+                            .strong()
+                            .color(ui::TEXT_PRIMARY),
+                    );
+                    let (pill_text, pill_color) = match &status {
+                        Status::WaitingForClipboard => {
+                            ("Waiting for clipboard".to_string(), ui::TEXT_MUTED)
+                        }
+                        Status::Translating => ("Translating...".to_string(), ui::WARNING),
+                        Status::Done { provider } => {
+                            (format!("Up to date · {provider}"), ui::SUCCESS)
+                        }
+                        Status::Error(_) => ("Error".to_string(), ui::DANGER),
+                    };
+                    ui::status_dot_pill(ui, &pill_text, pill_color);
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui::labeled_toggle(ui, &mut self.show_source, "Show source");
+                    });
                 });
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Copy translation").clicked() {
-                    ctx.copy_text(translated.clone());
-                    self.copied_flash = Some(Instant::now());
-                }
-                if ui.button("Close").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                if let Some(t) = self.copied_flash {
-                    if t.elapsed().as_secs_f32() < 1.5 {
-                        ui.label("Copied!");
-                    } else {
-                        self.copied_flash = None;
-                    }
-                }
             });
-        });
+
+        egui::TopBottomPanel::bottom("live_footer")
+            .frame(ui::footer_panel_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let copy_resp = ui
+                        .add_enabled_ui(!translated.is_empty(), |ui| {
+                            ui::copy_button(ui, copied_recently, "Copy translation")
+                        })
+                        .inner;
+                    if copy_resp.clicked() {
+                        ctx.copy_text(translated.clone());
+                        self.copied_flash = Some(Instant::now());
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui::secondary_button(ui, "Close").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        ui.label(egui::RichText::new("Esc").size(11.5).color(ui::TEXT_MUTED));
+                    });
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(ui::central_panel_frame())
+            .show(ctx, |ui| {
+                if let Status::Error(ref err) = status {
+                    ui::error_banner(ui, err);
+                    ui.add_space(12.0);
+                }
+
+                if source.is_empty() && translated.is_empty() && !matches!(status, Status::Error(_))
+                {
+                    ui.centered_and_justified(|ui| {
+                        ui::card_frame().show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Copy any text to your clipboard — translations appear here automatically.",
+                                )
+                                .color(ui::TEXT_SECONDARY),
+                            );
+                        });
+                    });
+                    return;
+                }
+
+                if self.show_source {
+                    ui::section_label(ui, "SOURCE");
+                    ui.add_space(4.0);
+                    let src_max_h = (ui.available_height() * 0.30).max(60.0);
+                    let src_size = (self.font_size * 0.9).max(12.0);
+                    ui::inset_frame().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_source("live_source")
+                            .max_height(src_max_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&source)
+                                            .size(src_size)
+                                            .color(ui::TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    });
+                    ui.add_space(12.0);
+                }
+
+                ui::section_label(ui, "TRANSLATED");
+                ui.add_space(4.0);
+                ui::accent_card_frame().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_source("live_translated")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&translated)
+                                        .size(self.font_size)
+                                        .color(ui::TEXT_PRIMARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+            });
 
         ctx.request_repaint_after(Duration::from_millis(200));
     }

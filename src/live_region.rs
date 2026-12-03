@@ -20,17 +20,6 @@ enum Status {
     Error(String),
 }
 
-impl Status {
-    fn label(&self) -> String {
-        match self {
-            Status::Watching => "Watching region...".to_string(),
-            Status::Translating => "Translating...".to_string(),
-            Status::Done { provider } => format!("Up to date (via {provider})"),
-            Status::Error(e) => format!("Error: {e}"),
-        }
-    }
-}
-
 /// One watched region's rectangle, display name, and independent OCR/
 /// translate state. Keyed by a stable id in [`RegionsData::regions`] (not a
 /// plain `Vec` index), so deleting one region never shifts another's
@@ -236,7 +225,7 @@ pub fn run(cfg: &AppConfig) -> Result<()> {
             "ocr-translate-live-region",
             native_options.clone(),
             Box::new(|cc| {
-                crate::fonts::install_cjk_fallback(&cc.egui_ctx);
+                crate::ui::setup(&cc.egui_ctx);
                 Ok(Box::new(app))
             }),
         )
@@ -307,8 +296,8 @@ fn existing_regions(regions: &SharedRegions) -> Vec<ExistingRegion> {
         .lock()
         .unwrap()
         .regions
-        .iter()
-        .map(|(_, r)| ExistingRegion {
+        .values()
+        .map(|r| ExistingRegion {
             rect: r.rect,
             name: r.name.clone(),
         })
@@ -459,8 +448,12 @@ const QUICK_CAPTURE_FLASH_ID: usize = usize::MAX;
 impl eframe::App for LiveRegionApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
+            if self.renaming_id.is_some() {
+                self.renaming_id = None;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
         }
 
         // Apply any commands queued externally (`region-capture`,
@@ -503,14 +496,12 @@ impl eframe::App for LiveRegionApp {
         struct RegionSnapshot {
             id: usize,
             name: String,
-            status_label: String,
+            status: Status,
             source: String,
             translated: String,
         }
-        let (quick_capture, snapshot): (
-            Option<(String, String, String, bool)>,
-            Vec<RegionSnapshot>,
-        ) = {
+        type QuickCaptureSnapshot = (String, String, String, bool);
+        let (quick_capture, snapshot): (Option<QuickCaptureSnapshot>, Vec<RegionSnapshot>) = {
             let guard = self.regions.lock().unwrap();
             let quick = guard.quick_capture.as_ref().map(|q| {
                 (
@@ -526,11 +517,7 @@ impl eframe::App for LiveRegionApp {
                 .map(|(&id, r)| RegionSnapshot {
                     id,
                     name: r.name.clone(),
-                    status_label: r
-                        .status
-                        .as_ref()
-                        .map(Status::label)
-                        .unwrap_or_else(|| Status::Watching.label()),
+                    status: r.status.clone().unwrap_or(Status::Watching),
                     source: r.source.clone(),
                     translated: r.translated.clone(),
                 })
@@ -538,140 +525,292 @@ impl eframe::App for LiveRegionApp {
             (quick, regions)
         };
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.style_mut().override_font_id = Some(egui::FontId::proportional(self.font_size));
+        let region_count = snapshot.len();
+        let count_pill = format!(
+            "{region_count} {}",
+            if region_count == 1 {
+                "region"
+            } else {
+                "regions"
+            }
+        );
 
-            ui.horizontal(|ui| {
-                ui.heading("Live Region Translate");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.show_source, "Show source");
-                    if ui.button("+ Add Region").clicked() {
+        egui::TopBottomPanel::top("region_header")
+            .frame(crate::ui::header_panel_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Live Region")
+                            .size(16.0)
+                            .strong()
+                            .color(crate::ui::TEXT_PRIMARY),
+                    );
+                    crate::ui::badge(
+                        ui,
+                        &count_pill,
+                        crate::ui::TEXT_SECONDARY,
+                        crate::ui::BG_INPUT,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        crate::ui::labeled_toggle(ui, &mut self.show_source, "Show source");
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if crate::ui::primary_button(ui, "+ Add Region").clicked() {
                         self.pending_action.set(PendingAction::AddRegion);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if ui.button("Quick Capture").clicked() {
+                    if crate::ui::secondary_button(ui, "Quick Capture").clicked() {
                         self.pending_action.set(PendingAction::QuickCapture);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if ui.button("Show Regions").clicked() {
+                    if crate::ui::secondary_button(ui, "Show Regions").clicked() {
                         self.pending_action.set(PendingAction::ShowRegions);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
             });
-            ui.separator();
 
-            egui::ScrollArea::vertical()
-                .id_source("regions_scroll")
-                .show(ui, |ui| {
-                    // Quick Capture always occupies the first row, when
-                    // present — toggleable rather than always shown, since
-                    // a one-off lookup you're done with shouldn't
-                    // permanently take up space above the regions you're
-                    // actually watching continuously.
-                    if let Some((source, translated, provider, mut visible)) = quick_capture {
-                        ui.group(|ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.strong("Quick Capture");
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Copy").clicked() {
-                                            ctx.copy_text(translated.clone());
-                                            self.copied_flash =
-                                                Some((QUICK_CAPTURE_FLASH_ID, Instant::now()));
-                                        }
-                                        if matches!(self.copied_flash, Some((id, _)) if id == QUICK_CAPTURE_FLASH_ID)
-                                        {
-                                            ui.label("Copied!");
-                                        }
-                                        if ui.checkbox(&mut visible, "Show").changed() {
-                                            if let Some(q) =
-                                                &mut self.regions.lock().unwrap().quick_capture
-                                            {
-                                                q.visible = visible;
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                            if visible {
-                                ui.label(egui::RichText::new(format!("via {provider}")).weak());
-                                if self.show_source {
-                                    ui.label(egui::RichText::new("Source").weak());
-                                    ui.add(egui::Label::new(&source).wrap());
-                                    ui.add_space(4.0);
-                                }
-                                ui.label(egui::RichText::new("Translated").weak());
-                                ui.add(egui::Label::new(&translated).wrap());
-                            }
-                        });
-                        ui.add_space(6.0);
-                    }
-
-                    for region in &snapshot {
-                        ui.group(|ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                if self.renaming_id == Some(region.id) {
-                                    ui.text_edit_singleline(&mut self.rename_buffer);
-                                    if ui.small_button("Save").clicked() {
-                                        if let Some(r) =
-                                            self.regions.lock().unwrap().regions.get_mut(&region.id)
-                                        {
-                                            r.name = self.rename_buffer.clone();
-                                        }
-                                        self.renaming_id = None;
-                                    }
-                                    if ui.small_button("Cancel").clicked() {
-                                        self.renaming_id = None;
-                                    }
-                                } else {
-                                    ui.strong(&region.name);
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Delete").clicked() {
-                                            self.regions.lock().unwrap().regions.remove(&region.id);
-                                        }
-                                        if self.renaming_id != Some(region.id)
-                                            && ui.small_button("Rename").clicked()
-                                        {
-                                            self.renaming_id = Some(region.id);
-                                            self.rename_buffer = region.name.clone();
-                                        }
-                                        if ui.small_button("Copy").clicked() {
-                                            ctx.copy_text(region.translated.clone());
-                                            self.copied_flash = Some((region.id, Instant::now()));
-                                        }
-                                        if matches!(self.copied_flash, Some((id, _)) if id == region.id)
-                                        {
-                                            ui.label("Copied!");
-                                        }
-                                    },
-                                );
-                            });
-                            ui.label(egui::RichText::new(&region.status_label).weak());
-
-                            if self.show_source {
-                                ui.label(egui::RichText::new("Source").weak());
-                                ui.add(egui::Label::new(&region.source).wrap());
-                                ui.add_space(4.0);
-                            }
-                            ui.label(egui::RichText::new("Translated").weak());
-                            ui.add(egui::Label::new(&region.translated).wrap());
-                        });
-                        ui.add_space(6.0);
-                    }
+        egui::TopBottomPanel::bottom("region_footer")
+            .frame(crate::ui::footer_panel_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Watching live screen regions")
+                            .size(12.0)
+                            .color(crate::ui::TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::ui::secondary_button(ui, "Close").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        ui.label(
+                            egui::RichText::new("Esc")
+                                .size(12.0)
+                                .color(crate::ui::TEXT_MUTED),
+                        );
+                    });
                 });
+            });
 
-            ui.add_space(4.0);
-            if ui.button("Close").clicked() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(crate::ui::central_panel_frame())
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_source("regions_scroll")
+                    .show(ui, |ui| {
+                        // Quick Capture always occupies the first row, when
+                        // present — toggleable rather than always shown, since
+                        // a one-off lookup you're done with shouldn't
+                        // permanently take up space above the regions you're
+                        // actually watching continuously.
+                        if let Some((source, translated, provider, mut visible)) = quick_capture {
+                            crate::ui::accent_card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    crate::ui::badge(
+                                        ui,
+                                        "QUICK CAPTURE",
+                                        crate::ui::ACCENT_HOVER,
+                                        crate::ui::ACCENT_SOFT,
+                                    );
+                                    crate::ui::badge(
+                                        ui,
+                                        &format!("via {provider}"),
+                                        crate::ui::TEXT_SECONDARY,
+                                        crate::ui::BG_INPUT,
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let copied = matches!(
+                                                self.copied_flash,
+                                                Some((id, _)) if id == QUICK_CAPTURE_FLASH_ID
+                                            );
+                                            if crate::ui::copy_button(ui, copied, "Copy").clicked()
+                                            {
+                                                ctx.copy_text(translated.clone());
+                                                self.copied_flash =
+                                                    Some((QUICK_CAPTURE_FLASH_ID, Instant::now()));
+                                            }
+                                            let toggle_label =
+                                                if visible { "Hide" } else { "Show" };
+                                            if crate::ui::secondary_button(ui, toggle_label)
+                                                .clicked()
+                                            {
+                                                visible = !visible;
+                                                if let Some(q) =
+                                                    &mut self.regions.lock().unwrap().quick_capture
+                                                {
+                                                    q.visible = visible;
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                                if visible {
+                                    ui.add_space(6.0);
+                                    if self.show_source && !source.is_empty() {
+                                        crate::ui::inset_frame().show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            crate::ui::section_label(ui, "SOURCE");
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&source)
+                                                        .size((self.font_size * 0.9).max(12.0))
+                                                        .color(crate::ui::TEXT_SECONDARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&translated)
+                                                .size(self.font_size)
+                                                .color(crate::ui::TEXT_PRIMARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                            ui.add_space(8.0);
+                        }
+
+                        for region in &snapshot {
+                            crate::ui::card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    if self.renaming_id == Some(region.id) {
+                                        let edit_resp =
+                                            ui.text_edit_singleline(&mut self.rename_buffer);
+                                        let enter_commit = edit_resp.lost_focus()
+                                            && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                        if enter_commit
+                                            || crate::ui::primary_button(ui, "Save").clicked()
+                                        {
+                                            if let Some(r) = self
+                                                .regions
+                                                .lock()
+                                                .unwrap()
+                                                .regions
+                                                .get_mut(&region.id)
+                                            {
+                                                r.name = self.rename_buffer.clone();
+                                            }
+                                            self.renaming_id = None;
+                                        }
+                                        if crate::ui::secondary_button(ui, "Cancel").clicked() {
+                                            self.renaming_id = None;
+                                        }
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(&region.name)
+                                                .strong()
+                                                .color(crate::ui::TEXT_PRIMARY),
+                                        );
+                                        let (pill_text, pill_color) = match &region.status {
+                                            Status::Watching => {
+                                                ("Watching".to_string(), crate::ui::CYAN)
+                                            }
+                                            Status::Translating => {
+                                                ("Translating...".to_string(), crate::ui::WARNING)
+                                            }
+                                            Status::Done { provider } => (
+                                                format!("Up to date · {provider}"),
+                                                crate::ui::SUCCESS,
+                                            ),
+                                            Status::Error(_) => {
+                                                ("Error".to_string(), crate::ui::DANGER)
+                                            }
+                                        };
+                                        crate::ui::status_dot_pill(ui, &pill_text, pill_color);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if crate::ui::ghost_danger_button(ui, "Delete")
+                                                .clicked()
+                                            {
+                                                self.regions
+                                                    .lock()
+                                                    .unwrap()
+                                                    .regions
+                                                    .remove(&region.id);
+                                            }
+                                            let copied = matches!(
+                                                self.copied_flash,
+                                                Some((id, _)) if id == region.id
+                                            );
+                                            let copy_resp = ui
+                                                .add_enabled_ui(
+                                                    !region.translated.is_empty(),
+                                                    |ui| crate::ui::copy_button(ui, copied, "Copy"),
+                                                )
+                                                .inner;
+                                            if copy_resp.clicked() {
+                                                ctx.copy_text(region.translated.clone());
+                                                self.copied_flash =
+                                                    Some((region.id, Instant::now()));
+                                            }
+                                            if self.renaming_id != Some(region.id)
+                                                && crate::ui::secondary_button(ui, "Rename")
+                                                    .clicked()
+                                            {
+                                                self.renaming_id = Some(region.id);
+                                                self.rename_buffer = region.name.clone();
+                                            }
+                                        },
+                                    );
+                                });
+
+                                if let Status::Error(err) = &region.status {
+                                    ui.add_space(6.0);
+                                    crate::ui::error_banner(ui, err);
+                                }
+
+                                if self.show_source && !region.source.is_empty() {
+                                    ui.add_space(6.0);
+                                    crate::ui::inset_frame().show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        crate::ui::section_label(ui, "SOURCE");
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&region.source)
+                                                    .size((self.font_size * 0.9).max(12.0))
+                                                    .color(crate::ui::TEXT_SECONDARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                }
+
+                                ui.add_space(6.0);
+                                if region.translated.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("Waiting for text...")
+                                            .size(self.font_size)
+                                            .color(crate::ui::TEXT_MUTED),
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&region.translated)
+                                                .size(self.font_size)
+                                                .color(crate::ui::TEXT_PRIMARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                            ui.add_space(8.0);
+                        }
+                    });
+            });
 
         ctx.request_repaint_after(Duration::from_millis(200));
     }

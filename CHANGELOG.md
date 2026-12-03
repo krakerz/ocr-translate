@@ -4,6 +4,19 @@ All notable changes to this project are documented here, following the [Keep a C
 
 Each entry is a `## [version] - date` header, used by `.github/workflows/autobuild.yml` to pull the matching section into that version's GitHub Release notes — keep that format so it stays parseable. Bullets only, one line each (never hard-wrapped — GitHub turns a wrapped source line into a stray `<br>`), roughly a sentence, the user-visible fact and nothing else.
 
+## [1.13.0] - 2026-11-28
+
+### Changed
+
+- Redesigned all app windows with a unified dark theme, custom typography, status pills, toggle switches, and improved button hierarchy.
+- Settings window now uses a left sidebar for category navigation, a provider dropdown selector, and provider cards that show only the fields relevant to each provider kind and mode.
+- Crop and region selection overlay now dims the area outside the selection, displays live pixel dimensions, adds crosshair guides, and renders a floating controls pill.
+
+### Fixed
+
+- Capture no longer freezes or triggers a compositor "not responding" prompt during slow translations — the translation window now opens immediately with live OCR and translation progress.
+- Silenced spurious `zbus::proxy` portal request warnings in default logs.
+
 ## [1.12.0] - 2026-11-04
 
 ### Fixed
