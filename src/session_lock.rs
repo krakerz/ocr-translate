@@ -50,6 +50,7 @@ impl SessionLock {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)
             .with_context(|| format!("failed to open lock file {}", path.display()))?;
         Ok(Self {
@@ -118,7 +119,7 @@ pub fn resolve_conflict<'a>(
     blocking_name: &str,
 ) -> Result<Option<fd_lock::RwLockWriteGuard<'a, File>>> {
     if !lock.is_active() {
-        return Ok(lock.try_acquire()?);
+        return lock.try_acquire();
     }
 
     let pid = lock.holder_pid();
