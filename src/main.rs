@@ -25,6 +25,7 @@ mod session_lock;
 mod settings;
 mod translate;
 mod tray;
+mod ui;
 
 use std::path::PathBuf;
 
@@ -134,8 +135,8 @@ enum Command {
 /// stdout-only behavior — a terminal is already available there.
 #[cfg(target_os = "windows")]
 fn init_logging() {
-    let filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,zbus::proxy=error".into());
     let log_file = config::app_config_dir().and_then(|dir| {
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::OpenOptions::new()
@@ -158,7 +159,8 @@ fn init_logging() {
 fn init_logging() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,zbus::proxy=error".into()),
         )
         .init();
 }
@@ -232,10 +234,12 @@ fn run_capture_cycle_inner(cfg: &AppConfig) -> Result<()> {
         return Ok(());
     };
 
-    let Some((text, translated, provider_used)) = run_capture_pipeline(cfg)? else {
+    tracing::info!("capturing...");
+    let Some(cropped) = capture::acquire(&cfg.capture, &cfg.popup)? else {
+        tracing::info!("selection cancelled");
         return Ok(());
     };
-    popup::show_result(&text, &translated, &provider_used, &cfg.translate)?;
+    popup::show_capture(cropped, cfg)?;
     Ok(())
 }
 

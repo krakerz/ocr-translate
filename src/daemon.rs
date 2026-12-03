@@ -138,6 +138,7 @@ fn acquire_single_instance_lock() -> Result<fd_lock::RwLock<std::fs::File>> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .open(&path)
         .with_context(|| format!("failed to open lock file {}", path.display()))?;
     Ok(fd_lock::RwLock::new(file))
